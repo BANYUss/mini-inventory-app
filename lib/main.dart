@@ -5,8 +5,10 @@ import 'package:provider/single_child_widget.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'core/theme/app_theme.dart';
+import 'providers/auth_provider.dart';
 import 'providers/product_provider.dart';
-import 'screens/home_screen.dart';
+import 'screens/auth_gate.dart';
+import 'services/auth_service.dart';
 import 'services/product_service.dart';
 
 Future<void> main() async {
@@ -35,14 +37,22 @@ Future<void> main() async {
 }
 
 class MiniInventoryApp extends StatelessWidget {
-  const MiniInventoryApp({super.key, this.productService});
+  const MiniInventoryApp({
+    super.key,
+    this.productService,
+    this.authService,
+  });
 
   final ProductService? productService;
+  final AuthService? authService;
 
   @override
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: <SingleChildWidget>[
+        ChangeNotifierProvider<AuthProvider>(
+          create: (_) => AuthProvider(authService: authService),
+        ),
         ChangeNotifierProvider<ProductProvider>(
           create: (_) => ProductProvider(productService: productService),
         ),
@@ -51,7 +61,7 @@ class MiniInventoryApp extends StatelessWidget {
         title: 'Mini Inventory ERP',
         debugShowCheckedModeBanner: false,
         theme: AppTheme.lightTheme,
-        home: const HomeScreen(),
+        home: const AuthGate(),
       ),
     );
   }

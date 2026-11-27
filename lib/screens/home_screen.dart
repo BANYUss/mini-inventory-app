@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../core/theme/app_theme.dart';
 import '../models/product_model.dart';
+import '../providers/auth_provider.dart';
 import '../providers/product_provider.dart';
 import '../widgets/product_card.dart';
 import 'product_detail_screen.dart';
@@ -26,7 +27,9 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      context.read<ProductProvider>().fetchProducts();
+      if (context.read<AuthProvider>().isAuthenticated) {
+        context.read<ProductProvider>().fetchProducts();
+      }
     });
   }
 
@@ -82,6 +85,98 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _confirmAndLogout() async {
+    final authProvider = context.read<AuthProvider>();
+    if (authProvider.isLoading) return;
+
+    final productProvider = context.read<ProductProvider>();
+    final userEmail = authProvider.userEmail?.trim();
+    final displayEmail =
+        (userEmail != null && userEmail.isNotEmpty) ? userEmail : 'Akun Staf';
+
+    final shouldLogout = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        final textTheme = Theme.of(dialogContext).textTheme;
+        return AlertDialog(
+          title: const Text('Keluar dari Akun?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                'Anda sedang masuk sebagai:',
+                style: textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppTheme.border),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    const Icon(
+                      Icons.person_outline_rounded,
+                      size: 18,
+                      color: AppTheme.primarySlate,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        displayEmail,
+                        style: textTheme.labelLarge,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Sesi Anda akan diakhiri dan Anda harus masuk kembali untuk mengakses inventaris.',
+                style: textTheme.bodyMedium,
+              ),
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Batal'),
+            ),
+            ElevatedButton(
+              key: const Key('confirm_logout_button'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.error,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Keluar'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (shouldLogout != true || !mounted) return;
+
+    productProvider.clearProducts();
+    final errorMessage = await authProvider.signOut();
+
+    if (!mounted) return;
+    if (errorMessage != null) {
+      _showSnackBar(errorMessage, isError: true);
+      if (authProvider.isAuthenticated) {
+        productProvider.fetchProducts();
+      }
+    }
+  }
+
   void _showSnackBar(String message, {bool isError = false}) {
     final messenger = ScaffoldMessenger.of(context);
     messenger.hideCurrentSnackBar();
@@ -96,11 +191,21 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<ProductProvider>();
+    final isAuthLoading =
+        context.select<AuthProvider, bool>((auth) => auth.isLoading);
     final hasSearchQuery = provider.searchQuery.isNotEmpty;
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Mini Inventory ERP'),
+        actions: <Widget>[
+          IconButton(
+            key: const Key('home_logout_button'),
+            tooltip: 'Keluar',
+            onPressed: isAuthLoading ? null : _confirmAndLogout,
+            icon: const Icon(Icons.logout_rounded),
+          ),
+        ],
       ),
       body: Column(
         children: <Widget>[

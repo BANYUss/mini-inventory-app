@@ -238,6 +238,17 @@ class ProductProvider extends ChangeNotifier {
     }
   }
 
+  /// Membersihkan seluruh daftar produk dan state sementara di memori saat logout.
+  void clearProducts() {
+    _products = <Product>[];
+    _isLoading = false;
+    _isSubmitting = false;
+    _errorMessage = null;
+    _searchQuery = '';
+    _updatingStockIds.clear();
+    _safeNotifyListeners();
+  }
+
   String _extractErrorMessage(Object error) {
     const prefix = 'Exception: ';
     final rawMessage = error.toString().trim();

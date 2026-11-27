@@ -3,14 +3,123 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'package:mini_inventory_app/core/utils/currency_formatter.dart';
 import 'package:mini_inventory_app/main.dart';
 import 'package:mini_inventory_app/models/product_model.dart';
+import 'package:mini_inventory_app/providers/auth_provider.dart';
 import 'package:mini_inventory_app/providers/product_provider.dart';
+import 'package:mini_inventory_app/screens/home_screen.dart';
+import 'package:mini_inventory_app/screens/login_screen.dart';
 import 'package:mini_inventory_app/screens/product_detail_screen.dart';
 import 'package:mini_inventory_app/screens/product_form_screen.dart';
+import 'package:mini_inventory_app/services/auth_service.dart';
 import 'package:mini_inventory_app/services/product_service.dart';
+
+User _sampleUser({
+  String id = 'staff-user-1',
+  String email = 'staf.gudang@erp.id',
+}) {
+  return User(
+    id: id,
+    appMetadata: const <String, dynamic>{},
+    userMetadata: const <String, dynamic>{},
+    aud: 'authenticated',
+    createdAt: '2026-11-28T00:00:00.000Z',
+    email: email,
+  );
+}
+
+Session _sampleSession(User user) {
+  return Session(
+    accessToken: 'fake-access-token',
+    tokenType: 'bearer',
+    user: user,
+  );
+}
+
+class _FakeAuthService implements AuthService {
+  _FakeAuthService({
+    User? initialUser,
+    this.signUpRequiresConfirmation = false,
+    this.signInHandler,
+  }) : _currentUser = initialUser;
+
+  final StreamController<AuthState> _authStateController =
+      StreamController<AuthState>.broadcast();
+
+  User? _currentUser;
+  Object? signInError;
+  Object? signUpError;
+  Object? signOutError;
+  bool signUpRequiresConfirmation;
+  Future<AuthResponse> Function(String email, String password)? signInHandler;
+
+  int signInCallCount = 0;
+  int signUpCallCount = 0;
+  int signOutCallCount = 0;
+
+  bool get hasListener => _authStateController.hasListener;
+
+  @override
+  User? get currentUser => _currentUser;
+
+  @override
+  Stream<AuthState> get authStateChanges => _authStateController.stream;
+
+  void emitAuthState(AuthChangeEvent event, User? user) {
+    _currentUser = user;
+    _authStateController.add(
+      AuthState(event, user != null ? _sampleSession(user) : null),
+    );
+  }
+
+  @override
+  Future<AuthResponse> signIn(String email, String password) async {
+    signInCallCount++;
+    if (signInHandler != null) {
+      return signInHandler!(email, password);
+    }
+    if (signInError != null) {
+      throw signInError!;
+    }
+    final user = _sampleUser(email: email.trim());
+    final session = _sampleSession(user);
+    _currentUser = user;
+    _authStateController.add(AuthState(AuthChangeEvent.signedIn, session));
+    return AuthResponse(user: user, session: session);
+  }
+
+  @override
+  Future<AuthResponse> signUp(String email, String password) async {
+    signUpCallCount++;
+    if (signUpError != null) {
+      throw signUpError!;
+    }
+    final user = _sampleUser(id: 'new-staff-1', email: email.trim());
+    if (signUpRequiresConfirmation) {
+      return AuthResponse(user: user, session: null);
+    }
+    final session = _sampleSession(user);
+    _currentUser = user;
+    _authStateController.add(AuthState(AuthChangeEvent.signedIn, session));
+    return AuthResponse(user: user, session: session);
+  }
+
+  @override
+  Future<void> signOut() async {
+    signOutCallCount++;
+    if (signOutError != null) {
+      throw signOutError!;
+    }
+    _currentUser = null;
+    _authStateController.add(const AuthState(AuthChangeEvent.signedOut, null));
+  }
+
+  Future<void> dispose() => _authStateController.close();
+}
 
 class _FakeProductService implements ProductService {
   _FakeProductService({
@@ -235,6 +344,94 @@ void main() {
     });
   });
 
+  group('AuthProvider', () {
+    test('syncs user from authStateChanges and cancels subscription on dispose',
+        () async {
+      final authService = _FakeAuthService();
+      final provider = AuthProvider(authService: authService);
+
+      expect(provider.isAuthenticated, isFalse);
+      expect(authService.hasListener, isTrue);
+
+      final user = _sampleUser(email: 'admin@gudang.id');
+      authService.emitAuthState(AuthChangeEvent.signedIn, user);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(provider.isAuthenticated, isTrue);
+      expect(provider.userEmail, 'admin@gudang.id');
+
+      authService.emitAuthState(AuthChangeEvent.signedOut, null);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(provider.isAuthenticated, isFalse);
+      expect(provider.user, isNull);
+
+      provider.dispose();
+      expect(authService.hasListener, isFalse);
+      await authService.dispose();
+    });
+
+    test('signIn handles loading state, prevents double-submit, and maps errors',
+        () async {
+      final completer = Completer<AuthResponse>();
+      final authService = _FakeAuthService(
+        signInHandler: (_, _) => completer.future,
+      );
+      final provider = AuthProvider(authService: authService);
+
+      final firstCall = provider.signIn('staf@erp.id', 'rahasia123');
+      expect(provider.isLoading, isTrue);
+
+      final duplicateError = await provider.signIn('staf@erp.id', 'rahasia123');
+      expect(duplicateError, isNotNull);
+      expect(authService.signInCallCount, 1);
+
+      final user = _sampleUser(email: 'staf@erp.id');
+      completer.complete(
+        AuthResponse(user: user, session: _sampleSession(user)),
+      );
+      final firstError = await firstCall;
+
+      expect(firstError, isNull);
+      expect(provider.isLoading, isFalse);
+      expect(provider.isAuthenticated, isTrue);
+      expect(provider.userEmail, 'staf@erp.id');
+
+      final signOutError = await provider.signOut();
+      expect(signOutError, isNull);
+      expect(provider.isAuthenticated, isFalse);
+
+      authService.signInHandler = null;
+      authService.signInError = Exception(
+        'Email atau password salah. Periksa kembali data login Anda.',
+      );
+      final invalidError = await provider.signIn('staf@erp.id', 'salah123');
+      expect(
+        invalidError,
+        'Email atau password salah. Periksa kembali data login Anda.',
+      );
+      expect(provider.isAuthenticated, isFalse);
+
+      provider.dispose();
+      await authService.dispose();
+    });
+
+    test('signUp handles email confirmation pending without authenticating early',
+        () async {
+      final authService = _FakeAuthService(signUpRequiresConfirmation: true);
+      final provider = AuthProvider(authService: authService);
+
+      final error = await provider.signUp('baru@erp.id', 'rahasia123');
+
+      expect(error, isNull);
+      expect(provider.isLoading, isFalse);
+      expect(provider.isAuthenticated, isFalse);
+
+      provider.dispose();
+      await authService.dispose();
+    });
+  });
+
   group('ProductProvider', () {
     test('fetchProducts computes totalSku, totalStock, and filters cleanly',
         () async {
@@ -257,6 +454,24 @@ void main() {
 
       provider.setSearchQuery('tidak-ada');
       expect(provider.filteredProducts, isEmpty);
+    });
+
+    test('clearProducts wipes in-memory products, query, and error state',
+        () async {
+      final service = _FakeProductService(initialProducts: _sampleProducts());
+      final provider = ProductProvider(productService: service);
+
+      await provider.fetchProducts();
+      provider.setSearchQuery('keyboard');
+      expect(provider.products, hasLength(3));
+
+      provider.clearProducts();
+
+      expect(provider.products, isEmpty);
+      expect(provider.totalSku, 0);
+      expect(provider.totalStock, 0);
+      expect(provider.searchQuery, isEmpty);
+      expect(provider.errorMessage, isNull);
     });
 
     test('fetchProducts exposes clean errorMessage on failure', () async {
@@ -349,7 +564,6 @@ void main() {
       final firstCall = provider.addProduct(newProduct);
       expect(provider.isSubmitting, isTrue);
 
-      // Panggilan kedua saat masih submitting harus ditolak tanpa memanggil service.
       final duplicateCallError = await provider.addProduct(newProduct);
       expect(duplicateCallError, isNotNull);
       expect(service.addProductCallCount, 1);
@@ -434,13 +648,207 @@ void main() {
     });
   });
 
+  group('AuthGate & LoginScreen widget tests', () {
+    testWidgets(
+      'shows LoginScreen when unauthenticated, validates inputs, signs in, and logs out cleanly',
+      (WidgetTester tester) async {
+        final authService = _FakeAuthService();
+        final productService = _FakeProductService(
+          initialProducts: _sampleProducts(),
+        );
+
+        await tester.pumpWidget(
+          MiniInventoryApp(
+            authService: authService,
+            productService: productService,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Belum login -> AuthGate menampilkan LoginScreen dan belum fetch produk.
+        expect(find.byType(LoginScreen), findsOneWidget);
+        expect(find.byType(HomeScreen), findsNothing);
+        expect(find.text('Mini Inventory ERP'), findsOneWidget);
+        expect(productService.getProductsCallCount, 0);
+
+        // Uji validasi email & password.
+        final submitFinder = find.byKey(const Key('auth_submit_button'));
+        await tester.ensureVisible(submitFinder);
+        await tester.tap(submitFinder);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Email wajib diisi.'), findsOneWidget);
+        expect(find.text('Password wajib diisi.'), findsOneWidget);
+
+        await tester.enterText(
+          find.byKey(const Key('auth_email_field')),
+          'bukan-email',
+        );
+        await tester.enterText(
+          find.byKey(const Key('auth_password_field')),
+          '123',
+        );
+        await tester.ensureVisible(submitFinder);
+        await tester.tap(submitFinder);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Format email tidak valid.'), findsOneWidget);
+        expect(find.text('Password minimal 6 karakter.'), findsOneWidget);
+
+        // Uji toggle visibility password.
+        expect(find.byTooltip('Tampilkan password'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const Key('auth_toggle_password_visibility')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('Sembunyikan password'), findsOneWidget);
+
+        // Uji gagal login -> tampil SnackBar error dan tetap di LoginScreen.
+        authService.signInError = Exception(
+          'Email atau password salah. Periksa kembali data login Anda.',
+        );
+        await tester.enterText(
+          find.byKey(const Key('auth_email_field')),
+          'staf.gudang@erp.id',
+        );
+        await tester.enterText(
+          find.byKey(const Key('auth_password_field')),
+          'salah123',
+        );
+        await tester.ensureVisible(submitFinder);
+        await tester.tap(submitFinder);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text(
+            'Email atau password salah. Periksa kembali data login Anda.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.byType(LoginScreen), findsOneWidget);
+
+        // Uji login sukses dengan loading indicator -> AuthGate masuk ke HomeScreen.
+        authService.signInError = null;
+        final loginCompleter = Completer<AuthResponse>();
+        authService.signInHandler = (_, _) => loginCompleter.future;
+
+        await tester.enterText(
+          find.byKey(const Key('auth_password_field')),
+          'rahasia123',
+        );
+        await tester.ensureVisible(submitFinder);
+        await tester.tap(submitFinder);
+        await tester.pump();
+
+        expect(find.text('Memproses...'), findsOneWidget);
+        expect(
+          tester.widget<ElevatedButton>(submitFinder).onPressed,
+          isNull,
+        );
+
+        final loggedInUser = _sampleUser(email: 'staf.gudang@erp.id');
+        loginCompleter.complete(
+          AuthResponse(
+            user: loggedInUser,
+            session: _sampleSession(loggedInUser),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(HomeScreen), findsOneWidget);
+        expect(find.byType(LoginScreen), findsNothing);
+        expect(productService.getProductsCallCount, 1);
+        expect(find.text('Keyboard Mechanical'), findsOneWidget);
+
+        // Uji tombol Logout -> AlertDialog menampilkan email user yang sedang login.
+        await tester.tap(find.byKey(const Key('home_logout_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Keluar dari Akun?'), findsOneWidget);
+        expect(find.text('staf.gudang@erp.id'), findsOneWidget);
+
+        // Tekan Batal -> tetap di HomeScreen.
+        await tester.tap(find.text('Batal'));
+        await tester.pumpAndSettle();
+        expect(find.byType(HomeScreen), findsOneWidget);
+        expect(authService.signOutCallCount, 0);
+
+        // Konfirmasi Keluar -> clearProducts() + signOut() -> kembali ke LoginScreen.
+        await tester.tap(find.byKey(const Key('home_logout_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('confirm_logout_button')));
+        await tester.pumpAndSettle();
+
+        expect(authService.signOutCallCount, 1);
+        expect(find.byType(LoginScreen), findsOneWidget);
+        expect(find.byType(HomeScreen), findsNothing);
+
+        final loginContext = tester.element(find.byType(LoginScreen));
+        expect(loginContext.read<ProductProvider>().products, isEmpty);
+
+        await authService.dispose();
+      },
+    );
+
+    testWidgets(
+      'supports toggle to Daftar Akun Staf mode and shows confirmation SnackBar when email verification is needed',
+      (WidgetTester tester) async {
+        final authService = _FakeAuthService(signUpRequiresConfirmation: true);
+        final productService = _FakeProductService();
+
+        await tester.pumpWidget(
+          MiniInventoryApp(
+            authService: authService,
+            productService: productService,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('auth_mode_signup_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('Buat Akun Staf'), findsOneWidget);
+
+        await tester.enterText(
+          find.byKey(const Key('auth_email_field')),
+          'staf.baru@erp.id',
+        );
+        await tester.enterText(
+          find.byKey(const Key('auth_password_field')),
+          'password123',
+        );
+        final submitFinder = find.byKey(const Key('auth_submit_button'));
+        await tester.ensureVisible(submitFinder);
+        await tester.tap(submitFinder);
+        await tester.pumpAndSettle();
+
+        expect(authService.signUpCallCount, 1);
+        expect(
+          find.text(
+            'Pendaftaran berhasil! Silakan cek email Anda untuk verifikasi lalu masuk.',
+          ),
+          findsOneWidget,
+        );
+        // Kembali ke mode Masuk agar user siap login setelah verifikasi.
+        expect(find.text('Masuk ke Aplikasi'), findsOneWidget);
+
+        await authService.dispose();
+      },
+    );
+  });
+
   group('HomeScreen widget tests', () {
     testWidgets(
       'displays summary banner, product cards, search with clear, and bottom list padding',
       (WidgetTester tester) async {
+        final authService = _FakeAuthService(initialUser: _sampleUser());
         final service = _FakeProductService(initialProducts: _sampleProducts());
 
-        await tester.pumpWidget(MiniInventoryApp(productService: service));
+        await tester.pumpWidget(
+          MiniInventoryApp(
+            authService: authService,
+            productService: service,
+          ),
+        );
         await tester.pumpAndSettle();
 
         expect(find.text('Mini Inventory ERP'), findsOneWidget);
@@ -453,12 +861,10 @@ void main() {
         expect(find.text('Rp 650.000'), findsOneWidget);
         expect(find.text('Stok Menipis'), findsOneWidget);
 
-        // Pastikan ListView memiliki padding bawah >= 88 agar tidak tertutup FAB.
         final listView = tester.widget<ListView>(find.byType(ListView));
         final padding = listView.padding! as EdgeInsets;
         expect(padding.bottom, greaterThanOrEqualTo(88));
 
-        // Scroll ke kartu ketiga untuk memverifikasi badge stok habis.
         await tester.scrollUntilVisible(
           find.text('Stok Habis'),
           200,
@@ -469,26 +875,32 @@ void main() {
         );
         expect(find.text('Stok Habis'), findsOneWidget);
 
-        // Cari berdasarkan SKU dan uji state hasil pencarian kosong.
         await tester.enterText(find.byType(TextField), 'tidak-ada');
         await tester.pumpAndSettle();
         expect(find.text('Barang Tidak Ditemukan'), findsOneWidget);
 
-        // Klik tombol clear (X) di search bar.
         await tester.tap(find.byTooltip('Hapus pencarian'));
         await tester.pumpAndSettle();
         expect(find.text('Keyboard Mechanical'), findsOneWidget);
+
+        await authService.dispose();
       },
     );
 
     testWidgets('shows loading, error with retry, and empty warehouse states',
         (WidgetTester tester) async {
+      final authService = _FakeAuthService(initialUser: _sampleUser());
       final fetchCompleter = Completer<List<Product>>();
       final service = _FakeProductService(
         getProductsHandler: () => fetchCompleter.future,
       );
 
-      await tester.pumpWidget(MiniInventoryApp(productService: service));
+      await tester.pumpWidget(
+        MiniInventoryApp(
+          authService: authService,
+          productService: service,
+        ),
+      );
       await tester.pump();
 
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
@@ -505,11 +917,14 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Gudang Masih Kosong'), findsOneWidget);
+
+      await authService.dispose();
     });
 
     testWidgets(
       'quick stock buttons update UI and show SnackBar on rollback failure',
       (WidgetTester tester) async {
+        final authService = _FakeAuthService(initialUser: _sampleUser());
         final service = _FakeProductService(
           initialProducts: <Product>[
             const Product(
@@ -523,7 +938,12 @@ void main() {
           ],
         );
 
-        await tester.pumpWidget(MiniInventoryApp(productService: service));
+        await tester.pumpWidget(
+          MiniInventoryApp(
+            authService: authService,
+            productService: service,
+          ),
+        );
         await tester.pumpAndSettle();
 
         expect(find.text('1 unit'), findsOneWidget);
@@ -543,6 +963,8 @@ void main() {
 
         expect(find.text('0 unit'), findsOneWidget);
         expect(find.text('Gagal menyimpan stok.'), findsOneWidget);
+
+        await authService.dispose();
       },
     );
   });
@@ -551,19 +973,23 @@ void main() {
     testWidgets(
       'validates form inputs, handles duplicate SKU error without closing, and adds product with loading state',
       (WidgetTester tester) async {
+        final authService = _FakeAuthService(initialUser: _sampleUser());
         final service = _FakeProductService(initialProducts: _sampleProducts());
 
-        await tester.pumpWidget(MiniInventoryApp(productService: service));
+        await tester.pumpWidget(
+          MiniInventoryApp(
+            authService: authService,
+            productService: service,
+          ),
+        );
         await tester.pumpAndSettle();
 
-        // Buka halaman tambah barang lewat FAB.
         await tester.tap(find.text('Tambah Barang'));
         await tester.pumpAndSettle();
         expect(find.byType(ProductFormScreen), findsOneWidget);
 
         final submitFinder = find.byKey(const Key('product_form_submit_button'));
 
-        // Submit kosong -> validasi seluruh field wajib muncul.
         await tester.ensureVisible(submitFinder);
         await tester.tap(submitFinder);
         await tester.pumpAndSettle();
@@ -574,7 +1000,6 @@ void main() {
         expect(find.text('Harga wajib diisi.'), findsOneWidget);
         expect(find.text('Stok wajib diisi.'), findsOneWidget);
 
-        // Validasi angka negatif dan bukan bilangan bulat.
         await tester.enterText(
           find.byKey(const Key('product_form_sku_field')),
           'sku-kb-001',
@@ -602,13 +1027,11 @@ void main() {
         expect(find.text('Harga tidak boleh negatif.'), findsOneWidget);
         expect(find.text('Stok harus berupa bilangan bulat.'), findsOneWidget);
 
-        // Pastikan SKU otomatis menjadi huruf kapital.
         final skuField = tester.widget<TextFormField>(
           find.byKey(const Key('product_form_sku_field')),
         );
         expect(skuField.controller?.text, 'SKU-KB-001');
 
-        // Perbaiki harga & stok, namun SKU masih duplikat -> error SnackBar, form tetap terbuka.
         await tester.enterText(
           find.byKey(const Key('product_form_price_field')),
           '450000',
@@ -630,7 +1053,6 @@ void main() {
         expect(find.byType(ProductFormScreen), findsOneWidget);
         expect(find.text('Headset Studio'), findsOneWidget);
 
-        // Ganti SKU menjadi unik dan uji loading state + pencegahan double-submit.
         final addCompleter = Completer<Product>();
         service.addProductHandler = (product) => addCompleter.future;
 
@@ -659,7 +1081,6 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Form tertutup, kembali ke HomeScreen, barang baru muncul & SnackBar tampil.
         expect(find.byType(ProductFormScreen), findsNothing);
         expect(find.text('Headset Studio'), findsOneWidget);
         expect(find.text('SKU-HD-004'), findsOneWidget);
@@ -667,19 +1088,26 @@ void main() {
           find.text('Barang "Headset Studio" berhasil ditambahkan.'),
           findsOneWidget,
         );
+
+        await authService.dispose();
       },
     );
 
     testWidgets(
       'navigates to ProductDetailScreen, edits product, and deletes after AlertDialog confirmation',
       (WidgetTester tester) async {
+        final authService = _FakeAuthService(initialUser: _sampleUser());
         final sample = _sampleProducts();
         final service = _FakeProductService(initialProducts: sample);
 
-        await tester.pumpWidget(MiniInventoryApp(productService: service));
+        await tester.pumpWidget(
+          MiniInventoryApp(
+            authService: authService,
+            productService: service,
+          ),
+        );
         await tester.pumpAndSettle();
 
-        // Ketuk kartu Mouse Wireless (stok 3 -> low stock) untuk membuka halaman detail.
         await tester.tap(find.text('Mouse Wireless'));
         await tester.pumpAndSettle();
 
@@ -694,7 +1122,6 @@ void main() {
             .format(sample[1].createdAt!.toLocal());
         expect(find.text(expectedDate), findsOneWidget);
 
-        // Uji Edit dari halaman Detail.
         final editButton = find.byKey(const Key('product_detail_edit_button'));
         await tester.ensureVisible(editButton);
         await tester.tap(editButton);
@@ -717,13 +1144,11 @@ void main() {
         await tester.tap(submitFinder);
         await tester.pumpAndSettle();
 
-        // Kembali ke Detail dengan data terbaru.
         expect(find.byType(ProductDetailScreen), findsOneWidget);
         expect(find.text('Mouse Wireless Ergonomic'), findsOneWidget);
         expect(find.text('Stok Aman'), findsOneWidget);
         expect(find.text('9 unit'), findsOneWidget);
 
-        // Tekan tombol Hapus -> muncul AlertDialog konfirmasi.
         final deleteButton =
             find.byKey(const Key('product_detail_delete_button'));
         await tester.ensureVisible(deleteButton);
@@ -732,20 +1157,17 @@ void main() {
 
         expect(find.text('Hapus Mouse Wireless Ergonomic?'), findsOneWidget);
 
-        // Tekan Batal -> batal menghapus.
         await tester.tap(find.text('Batal'));
         await tester.pumpAndSettle();
         expect(service.deleteProductCallCount, 0);
         expect(find.byType(ProductDetailScreen), findsOneWidget);
 
-        // Tekan Hapus lagi lalu konfirmasi di AlertDialog.
         await tester.ensureVisible(deleteButton);
         await tester.tap(deleteButton);
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('confirm_delete_product_button')));
         await tester.pumpAndSettle();
 
-        // Kembali ke HomeScreen, barang hilang dari daftar, SnackBar konfirmasi tampil.
         expect(service.deleteProductCallCount, 1);
         expect(find.byType(ProductDetailScreen), findsNothing);
         expect(find.text('Mouse Wireless Ergonomic'), findsNothing);
@@ -753,6 +1175,8 @@ void main() {
           find.text('Barang "Mouse Wireless Ergonomic" berhasil dihapus.'),
           findsOneWidget,
         );
+
+        await authService.dispose();
       },
     );
   });
