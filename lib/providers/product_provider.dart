@@ -104,12 +104,17 @@ class ProductProvider extends ChangeNotifier {
     _safeNotifyListeners();
   }
 
-  /// Menyesuaikan stok barang sebesar [delta] menggunakan pendekatan *optimistic UI*.
+  /// Menyesuaikan stok barang sebesar [delta] secara atomik melalui RPC
+  /// menggunakan pendekatan *optimistic UI* dengan *rollback* otomatis.
   ///
   /// Mengembalikan `null` jika berhasil (atau diabaikan karena sedang diproses),
   /// atau mengembalikan pesan error [String] jika validasi/request gagal
   /// sehingga UI dapat menampilkannya melalui `SnackBar`.
-  Future<String?> adjustStock(int productId, int delta) async {
+  Future<String?> adjustStock(
+    int productId,
+    int delta, {
+    String note = 'Penyesuaian cepat',
+  }) async {
     if (delta == 0) return null;
 
     // Cegah spam / race condition saat request stok produk ini masih berjalan.
@@ -135,11 +140,16 @@ class ProductProvider extends ChangeNotifier {
     _safeNotifyListeners();
 
     try {
-      final updatedProduct = await _service.updateStock(productId, nextStock);
+      final updatedStock = await _service.adjustStockAtomic(
+        productId,
+        delta,
+        note: note,
+      );
       final currentIndex =
           _products.indexWhere((product) => product.id == productId);
       if (currentIndex != -1) {
-        _products[currentIndex] = updatedProduct;
+        _products[currentIndex] =
+            _products[currentIndex].copyWith(stock: updatedStock);
       }
       return null;
     } catch (error) {

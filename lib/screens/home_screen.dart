@@ -5,8 +5,10 @@ import 'package:provider/provider.dart';
 import '../core/theme/app_theme.dart';
 import '../models/product_model.dart';
 import '../providers/auth_provider.dart';
+import '../providers/mutation_provider.dart';
 import '../providers/product_provider.dart';
 import '../widgets/product_card.dart';
+import 'mutation_history_screen.dart';
 import 'product_detail_screen.dart';
 import 'product_form_screen.dart';
 
@@ -85,11 +87,20 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _openMutationHistory() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => const MutationHistoryScreen(),
+      ),
+    );
+  }
+
   Future<void> _confirmAndLogout() async {
     final authProvider = context.read<AuthProvider>();
     if (authProvider.isLoading) return;
 
     final productProvider = context.read<ProductProvider>();
+    final mutationProvider = context.read<MutationProvider>();
     final userEmail = authProvider.userEmail?.trim();
     final displayEmail =
         (userEmail != null && userEmail.isNotEmpty) ? userEmail : 'Akun Staf';
@@ -166,6 +177,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (shouldLogout != true || !mounted) return;
 
     productProvider.clearProducts();
+    mutationProvider.clearMutations();
     final errorMessage = await authProvider.signOut();
 
     if (!mounted) return;
@@ -199,6 +211,12 @@ class _HomeScreenState extends State<HomeScreen> {
       appBar: AppBar(
         title: const Text('Mini Inventory ERP'),
         actions: <Widget>[
+          IconButton(
+            key: const Key('home_history_button'),
+            tooltip: 'Riwayat Mutasi',
+            onPressed: _openMutationHistory,
+            icon: const Icon(Icons.history),
+          ),
           IconButton(
             key: const Key('home_logout_button'),
             tooltip: 'Keluar',

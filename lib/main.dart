@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'core/theme/app_theme.dart';
 import 'providers/auth_provider.dart';
+import 'providers/mutation_provider.dart';
 import 'providers/product_provider.dart';
 import 'screens/auth_gate.dart';
 import 'services/auth_service.dart';
@@ -55,6 +56,9 @@ class MiniInventoryApp extends StatelessWidget {
         ),
         ChangeNotifierProvider<ProductProvider>(
           create: (_) => ProductProvider(productService: productService),
+        ),
+        ChangeNotifierProvider<MutationProvider>(
+          create: (_) => MutationProvider(productService: productService),
         ),
       ],
       child: MaterialApp(

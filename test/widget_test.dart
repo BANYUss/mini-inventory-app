@@ -9,10 +9,13 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:mini_inventory_app/core/utils/currency_formatter.dart';
 import 'package:mini_inventory_app/main.dart';
 import 'package:mini_inventory_app/models/product_model.dart';
+import 'package:mini_inventory_app/models/stock_mutation.dart';
 import 'package:mini_inventory_app/providers/auth_provider.dart';
+import 'package:mini_inventory_app/providers/mutation_provider.dart';
 import 'package:mini_inventory_app/providers/product_provider.dart';
 import 'package:mini_inventory_app/screens/home_screen.dart';
 import 'package:mini_inventory_app/screens/login_screen.dart';
+import 'package:mini_inventory_app/screens/mutation_history_screen.dart';
 import 'package:mini_inventory_app/screens/product_detail_screen.dart';
 import 'package:mini_inventory_app/screens/product_form_screen.dart';
 import 'package:mini_inventory_app/services/auth_service.dart';
@@ -124,13 +127,19 @@ class _FakeAuthService implements AuthService {
 class _FakeProductService implements ProductService {
   _FakeProductService({
     List<Product>? initialProducts,
+    List<StockMutation>? initialMutations,
     this.fetchError,
-    this.updateStockError,
+    this.adjustStockError,
+    this.getMutationsError,
     this.getProductsHandler,
-    this.updateStockHandler,
+    this.adjustStockHandler,
+    this.getStockMutationsHandler,
     this.addProductHandler,
   })  : _products = List<Product>.from(initialProducts ?? const <Product>[]),
-        _nextId = _computeNextId(initialProducts);
+        _mutations =
+            List<StockMutation>.from(initialMutations ?? const <StockMutation>[]),
+        _nextId = _computeNextId(initialProducts),
+        _nextMutationId = _computeNextMutationId(initialMutations);
 
   static int _computeNextId(List<Product>? products) {
     if (products == null || products.isEmpty) return 1;
@@ -142,22 +151,40 @@ class _FakeProductService implements ProductService {
     return maxId + 1;
   }
 
+  static int _computeNextMutationId(List<StockMutation>? mutations) {
+    if (mutations == null || mutations.isEmpty) return 1;
+    var maxId = 0;
+    for (final mutation in mutations) {
+      if (mutation.id > maxId) maxId = mutation.id;
+    }
+    return maxId + 1;
+  }
+
   final List<Product> _products;
+  final List<StockMutation> _mutations;
   int _nextId;
+  int _nextMutationId;
 
   Object? fetchError;
-  Object? updateStockError;
+  Object? adjustStockError;
+  Object? getMutationsError;
   Object? deleteProductError;
 
   Future<List<Product>> Function()? getProductsHandler;
-  Future<Product> Function(int id, int newStock)? updateStockHandler;
+  Future<int> Function(int productId, int delta, String note)?
+      adjustStockHandler;
+  Future<List<StockMutation>> Function(String? typeFilter)?
+      getStockMutationsHandler;
   Future<Product> Function(Product product)? addProductHandler;
 
   int getProductsCallCount = 0;
-  int updateStockCallCount = 0;
+  int adjustStockCallCount = 0;
+  int getStockMutationsCallCount = 0;
   int addProductCallCount = 0;
   int updateProductCallCount = 0;
   int deleteProductCallCount = 0;
+  String? lastMutationTypeFilter;
+  String? lastAdjustNote;
 
   @override
   Future<List<Product>> getProducts() async {
@@ -172,21 +199,73 @@ class _FakeProductService implements ProductService {
   }
 
   @override
-  Future<Product> updateStock(int id, int newStock) async {
-    updateStockCallCount++;
-    if (updateStockHandler != null) {
-      return updateStockHandler!(id, newStock);
+  Future<int> adjustStockAtomic(
+    int productId,
+    int delta, {
+    String note = 'Penyesuaian cepat',
+  }) async {
+    adjustStockCallCount++;
+    lastAdjustNote = note;
+    if (adjustStockHandler != null) {
+      return adjustStockHandler!(productId, delta, note);
     }
-    if (updateStockError != null) {
-      throw updateStockError!;
+    if (adjustStockError != null) {
+      throw adjustStockError!;
     }
-    final index = _products.indexWhere((product) => product.id == id);
+    final index = _products.indexWhere((product) => product.id == productId);
     if (index == -1) {
       throw Exception('Barang tidak ditemukan.');
     }
-    final updated = _products[index].copyWith(stock: newStock);
+    final previous = _products[index];
+    final nextStock = previous.stock + delta;
+    if (nextStock < 0) {
+      throw Exception('Stok barang tidak boleh kurang dari 0.');
+    }
+    final updated = previous.copyWith(stock: nextStock);
     _products[index] = updated;
-    return updated;
+
+    _mutations.insert(
+      0,
+      StockMutation(
+        id: _nextMutationId++,
+        productId: previous.id,
+        productSku: previous.sku,
+        productName: previous.name,
+        type: delta >= 0 ? StockMutation.typeIn : StockMutation.typeOut,
+        quantityChange: delta.abs(),
+        stockBefore: previous.stock,
+        stockAfter: nextStock,
+        note: note,
+        userEmail: 'staf.gudang@erp.id',
+        createdAt: DateTime.utc(2026, 11, 28, 3, 30),
+      ),
+    );
+
+    return nextStock;
+  }
+
+  @override
+  Future<List<StockMutation>> getStockMutations({String? typeFilter}) async {
+    getStockMutationsCallCount++;
+    lastMutationTypeFilter = typeFilter;
+    if (getStockMutationsHandler != null) {
+      return getStockMutationsHandler!(typeFilter);
+    }
+    if (getMutationsError != null) {
+      throw getMutationsError!;
+    }
+
+    final normalizedFilter = typeFilter?.trim().toUpperCase();
+    final filtered = _mutations.where((mutation) {
+      if (normalizedFilter == StockMutation.typeIn ||
+          normalizedFilter == StockMutation.typeOut) {
+        return mutation.type == normalizedFilter;
+      }
+      return true;
+    }).toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+
+    return filtered.take(100).toList();
   }
 
   @override
@@ -286,6 +365,37 @@ List<Product> _sampleProducts() {
       price: 2100000,
       stock: 0,
       createdAt: DateTime.utc(2026, 11, 27, 8),
+    ),
+  ];
+}
+
+List<StockMutation> _sampleMutations() {
+  return <StockMutation>[
+    StockMutation(
+      id: 102,
+      productId: 1,
+      productSku: 'SKU-KB-001',
+      productName: 'Keyboard Mechanical',
+      type: StockMutation.typeIn,
+      quantityChange: 5,
+      stockBefore: 7,
+      stockAfter: 12,
+      note: 'Restock dari supplier utama',
+      userEmail: 'staf.gudang@erp.id',
+      createdAt: DateTime.utc(2026, 11, 28, 2, 15),
+    ),
+    StockMutation(
+      id: 101,
+      productId: 2,
+      productSku: 'SKU-MS-002',
+      productName: 'Mouse Wireless',
+      type: StockMutation.typeOut,
+      quantityChange: 2,
+      stockBefore: 5,
+      stockAfter: 3,
+      note: 'Pengiriman pesanan cabang',
+      userEmail: 'admin.ops@erp.id',
+      createdAt: DateTime.utc(2026, 11, 28, 1, 5),
     ),
   ];
 }
@@ -489,11 +599,11 @@ void main() {
 
     test('adjustStock updates optimistically and prevents spam race condition',
         () async {
-      final completer = Completer<Product>();
+      final completer = Completer<int>();
       final sample = _sampleProducts();
       final service = _FakeProductService(
         initialProducts: sample,
-        updateStockHandler: (id, newStock) => completer.future,
+        adjustStockHandler: (productId, delta, note) => completer.future,
       );
       final provider = ProductProvider(productService: service);
       await provider.fetchProducts();
@@ -505,9 +615,10 @@ void main() {
 
       final ignoredResult = await provider.adjustStock(1, 1);
       expect(ignoredResult, isNull);
-      expect(service.updateStockCallCount, 1);
+      expect(service.adjustStockCallCount, 1);
+      expect(service.lastAdjustNote, 'Penyesuaian cepat');
 
-      completer.complete(sample.first.copyWith(stock: 13));
+      completer.complete(13);
       final firstResult = await firstCall;
 
       expect(firstResult, isNull);
@@ -524,7 +635,7 @@ void main() {
       final error = await provider.adjustStock(3, -1);
 
       expect(error, isNotNull);
-      expect(service.updateStockCallCount, 0);
+      expect(service.adjustStockCallCount, 0);
       expect(provider.products.firstWhere((p) => p.id == 3).stock, 0);
     });
 
@@ -532,7 +643,7 @@ void main() {
         () async {
       final service = _FakeProductService(
         initialProducts: _sampleProducts(),
-        updateStockError: Exception('Koneksi ke Supabase terputus.'),
+        adjustStockError: Exception('Koneksi ke Supabase terputus.'),
       );
       final provider = ProductProvider(productService: service);
       await provider.fetchProducts();
@@ -785,6 +896,7 @@ void main() {
 
         final loginContext = tester.element(find.byType(LoginScreen));
         expect(loginContext.read<ProductProvider>().products, isEmpty);
+        expect(loginContext.read<MutationProvider>().mutations, isEmpty);
 
         await authService.dispose();
       },
@@ -951,13 +1063,13 @@ void main() {
         await tester.tap(find.byTooltip('Kurangi stok'));
         await tester.pumpAndSettle();
         expect(find.text('0 unit'), findsOneWidget);
-        expect(service.updateStockCallCount, 1);
+        expect(service.adjustStockCallCount, 1);
 
         await tester.tap(find.byTooltip('Kurangi stok'));
         await tester.pumpAndSettle();
-        expect(service.updateStockCallCount, 1);
+        expect(service.adjustStockCallCount, 1);
 
-        service.updateStockError = Exception('Gagal menyimpan stok.');
+        service.adjustStockError = Exception('Gagal menyimpan stok.');
         await tester.tap(find.byTooltip('Tambah stok'));
         await tester.pumpAndSettle();
 
@@ -1175,6 +1287,233 @@ void main() {
           find.text('Barang "Mouse Wireless Ergonomic" berhasil dihapus.'),
           findsOneWidget,
         );
+
+        await authService.dispose();
+      },
+    );
+  });
+
+  group('StockMutation model', () {
+    test('fromJson parses all stock_mutations columns safely', () {
+      final mutation = StockMutation.fromJson(<String, dynamic>{
+        'id': 55,
+        'product_id': 1,
+        'product_sku': 'SKU-KB-001',
+        'product_name': 'Keyboard Mechanical',
+        'type': 'in',
+        'quantity_change': 5,
+        'stock_before': 7,
+        'stock_after': 12,
+        'note': 'Penyesuaian cepat',
+        'user_email': 'staf.gudang@erp.id',
+        'created_at': '2026-11-28T02:15:00.000Z',
+      });
+
+      expect(mutation.id, 55);
+      expect(mutation.productId, 1);
+      expect(mutation.productSku, 'SKU-KB-001');
+      expect(mutation.productName, 'Keyboard Mechanical');
+      expect(mutation.type, StockMutation.typeIn);
+      expect(mutation.isIn, isTrue);
+      expect(mutation.isOut, isFalse);
+      expect(mutation.quantityChange, 5);
+      expect(mutation.stockBefore, 7);
+      expect(mutation.stockAfter, 12);
+      expect(mutation.note, 'Penyesuaian cepat');
+      expect(mutation.userEmail, 'staf.gudang@erp.id');
+      expect(mutation.createdAt, DateTime.utc(2026, 11, 28, 2, 15));
+    });
+
+    test('fromJson handles OUT mutation and nullable product_id', () {
+      final mutation = StockMutation.fromJson(<String, dynamic>{
+        'id': '56',
+        'product_id': null,
+        'product_sku': 'SKU-MS-002',
+        'product_name': 'Mouse Wireless',
+        'type': 'OUT',
+        'quantity_change': -2,
+        'stock_before': 5,
+        'stock_after': 3,
+        'note': null,
+        'user_email': 'admin.ops@erp.id',
+        'created_at': '2026-11-28T01:05:00.000Z',
+      });
+
+      expect(mutation.id, 56);
+      expect(mutation.productId, isNull);
+      expect(mutation.type, StockMutation.typeOut);
+      expect(mutation.isOut, isTrue);
+      expect(mutation.quantityChange, -2);
+      expect(mutation.note, isEmpty);
+    });
+  });
+
+  group('MutationProvider', () {
+    test('fetches mutations, switches ALL/IN/OUT filters, and clears state',
+        () async {
+      final service = _FakeProductService(initialMutations: _sampleMutations());
+      final provider = MutationProvider(productService: service);
+
+      await provider.fetchMutations();
+      expect(provider.isLoading, isFalse);
+      expect(provider.errorMessage, isNull);
+      expect(provider.selectedFilter, MutationProvider.filterAll);
+      expect(provider.mutations, hasLength(2));
+      expect(service.lastMutationTypeFilter, isNull);
+
+      await provider.setFilter(MutationProvider.filterIn);
+      expect(provider.selectedFilter, MutationProvider.filterIn);
+      expect(service.lastMutationTypeFilter, 'IN');
+      expect(provider.mutations, hasLength(1));
+      expect(provider.mutations.first.type, StockMutation.typeIn);
+
+      await provider.setFilter(MutationProvider.filterOut);
+      expect(provider.selectedFilter, MutationProvider.filterOut);
+      expect(service.lastMutationTypeFilter, 'OUT');
+      expect(provider.mutations, hasLength(1));
+      expect(provider.mutations.first.type, StockMutation.typeOut);
+
+      provider.clearMutations();
+      expect(provider.mutations, isEmpty);
+      expect(provider.selectedFilter, MutationProvider.filterAll);
+      expect(provider.errorMessage, isNull);
+      expect(provider.isLoading, isFalse);
+    });
+
+    test('exposes clean errorMessage when getStockMutations fails', () async {
+      final service = _FakeProductService(
+        getMutationsError: Exception('Gagal memuat riwayat mutasi stok.'),
+      );
+      final provider = MutationProvider(productService: service);
+
+      await provider.fetchMutations();
+
+      expect(provider.isLoading, isFalse);
+      expect(provider.mutations, isEmpty);
+      expect(provider.errorMessage, 'Gagal memuat riwayat mutasi stok.');
+    });
+  });
+
+  group('MutationHistoryScreen widget tests', () {
+    testWidgets(
+      'opens from HomeScreen history button, renders IN/OUT cards, filters by chip, and clears on logout',
+      (WidgetTester tester) async {
+        final authService = _FakeAuthService(initialUser: _sampleUser());
+        final sampleMutations = _sampleMutations();
+        final service = _FakeProductService(
+          initialProducts: _sampleProducts(),
+          initialMutations: sampleMutations,
+        );
+
+        await tester.pumpWidget(
+          MiniInventoryApp(
+            authService: authService,
+            productService: service,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Buka halaman riwayat mutasi lewat tombol Icons.history di AppBar HomeScreen.
+        expect(find.byIcon(Icons.history), findsOneWidget);
+        await tester.tap(find.byKey(const Key('home_history_button')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(MutationHistoryScreen), findsOneWidget);
+        expect(find.text('Riwayat Mutasi Stok'), findsOneWidget);
+        expect(find.text('Semua'), findsOneWidget);
+        expect(find.text('Masuk (IN)'), findsOneWidget);
+        expect(find.text('Keluar (OUT)'), findsOneWidget);
+
+        // Pastikan kedua kartu mutasi (IN & OUT) tampil lengkap.
+        expect(find.text('IN +5'), findsOneWidget);
+        expect(find.text('OUT -2'), findsOneWidget);
+        expect(find.text('Keyboard Mechanical'), findsOneWidget);
+        expect(find.text('SKU-KB-001'), findsOneWidget);
+        expect(find.text('7 → 12'), findsOneWidget);
+        expect(find.text('Restock dari supplier utama'), findsOneWidget);
+        expect(find.text('staf.gudang@erp.id'), findsOneWidget);
+        expect(find.text('Mouse Wireless'), findsOneWidget);
+        expect(find.text('SKU-MS-002'), findsOneWidget);
+        expect(find.text('5 → 3'), findsOneWidget);
+        expect(find.text('Pengiriman pesanan cabang'), findsOneWidget);
+        expect(find.text('admin.ops@erp.id'), findsOneWidget);
+
+        final expectedTime = DateFormat('dd MMM yyyy, HH:mm')
+            .format(sampleMutations.first.createdAt.toLocal());
+        expect(find.text(expectedTime), findsOneWidget);
+
+        // Filter Masuk (IN).
+        await tester.tap(find.byKey(const Key('mutation_filter_in')));
+        await tester.pumpAndSettle();
+        expect(find.text('IN +5'), findsOneWidget);
+        expect(find.text('OUT -2'), findsNothing);
+
+        // Filter Keluar (OUT).
+        await tester.tap(find.byKey(const Key('mutation_filter_out')));
+        await tester.pumpAndSettle();
+        expect(find.text('OUT -2'), findsOneWidget);
+        expect(find.text('IN +5'), findsNothing);
+
+        // Kembali ke Semua.
+        await tester.tap(find.byKey(const Key('mutation_filter_all')));
+        await tester.pumpAndSettle();
+        expect(find.text('IN +5'), findsOneWidget);
+        expect(find.text('OUT -2'), findsOneWidget);
+
+        // Kembali ke HomeScreen lalu logout -> pastikan MutationProvider ikut dibersihkan.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.byType(HomeScreen), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('home_logout_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('confirm_logout_button')));
+        await tester.pumpAndSettle();
+
+        final loginContext = tester.element(find.byType(LoginScreen));
+        expect(loginContext.read<MutationProvider>().mutations, isEmpty);
+
+        await authService.dispose();
+      },
+    );
+
+    testWidgets(
+      'handles loading, error with Coba Lagi retry, and empty states cleanly',
+      (WidgetTester tester) async {
+        final authService = _FakeAuthService(initialUser: _sampleUser());
+        final completer = Completer<List<StockMutation>>();
+        final service = _FakeProductService(
+          initialProducts: _sampleProducts(),
+          getStockMutationsHandler: (_) => completer.future,
+        );
+
+        await tester.pumpWidget(
+          MiniInventoryApp(
+            authService: authService,
+            productService: service,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('home_history_button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.text('Memuat riwayat mutasi...'), findsOneWidget);
+
+        completer.completeError(Exception('Server riwayat tidak merespons.'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Gagal Memuat Riwayat'), findsOneWidget);
+        expect(find.text('Server riwayat tidak merespons.'), findsOneWidget);
+        expect(find.text('Coba Lagi'), findsOneWidget);
+
+        service.getStockMutationsHandler = (_) async => <StockMutation>[];
+        await tester.tap(find.text('Coba Lagi'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Belum Ada Riwayat Mutasi'), findsOneWidget);
 
         await authService.dispose();
       },
